@@ -15,10 +15,22 @@ pub(crate) fn check(
     acquisition: crate::SqliteAcquisitionSchema,
 ) -> Result<(), BackendError> {
     let selection = (tx.layout(), acquisition);
-    let trusted = rusqlite::Connection::open_in_memory().map_err(rows::error)?;
-    for script in schema::scripts(selection) {
-        trusted.execute_batch(&script).map_err(rows::error)?;
-    }
+    // A Store marked as an export base also carries the change log: both of
+    // its tables, or neither. The count selects the shipped schema to compare.
+    let logged = match tx
+        .query(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('change_log','change_state')",
+            vec![],
+        )?
+        .first()
+        .ok_or(BackendError::Integrity)?
+        .get::<i64>(0)?
+    {
+        0 => false,
+        2 => true,
+        _ => return Err(BackendError::Integrity),
+    };
+    let trusted = shipped_scripts(selection, logged)?;
     let work = RefCell::new(SqlWork::default());
     let shipped = schema_rows(&trusted, &work)?;
     let shipped_definition = definition(&shipped)?;
@@ -40,7 +52,7 @@ pub(crate) fn check(
     // A Store `store upgrade` brought from schema 2 (#804) has `attempt`
     // appended after every other `commit` column, after the position columns
     // too when the Store had been position-migrated: admitted the same way.
-    let upgraded = with_attempt_appended(&shipped_scripts(selection)?, &work)?;
+    let upgraded = with_attempt_appended(&shipped_scripts(selection, logged)?, &work)?;
     let upgraded_definition = definition(&upgraded)?;
     reappend_attempt(&trusted)?;
     let migrated_upgraded = schema_rows(&trusted, &work)?;
@@ -48,7 +60,7 @@ pub(crate) fn check(
     let candidates = [&shipped, &migrated, &upgraded, &migrated_upgraded];
     let claims = tx.query(
         "SELECT count(*) FROM history_meta WHERE id=1 AND typeof(catalog_id)='blob' AND length(catalog_id)=32 AND typeof(catalog_incarnation)='integer' AND typeof(identity_format)='integer' AND typeof(schema_version)='integer' AND typeof(binding_key)='blob' AND length(binding_key) BETWEEN 1 AND 128 AND typeof(schema_source)='text' AND schema_source=?1 AND typeof(schema_definition)='text'",
-        vec![Param::Text(schema::source(selection))],
+        vec![Param::Text(schema::recorded_source(selection, logged))],
     )?;
     if claims
         .first()
@@ -119,13 +131,20 @@ pub(crate) fn check(
     Ok(())
 }
 
-/// A scratch database holding the shipped scripts.
+/// A scratch database holding the shipped scripts, with the change log when
+/// `logged`.
 fn shipped_scripts(
     selection: (crate::SqlitePackLayout, crate::SqliteAcquisitionSchema),
+    logged: bool,
 ) -> Result<rusqlite::Connection, BackendError> {
     let scratch = rusqlite::Connection::open_in_memory().map_err(rows::error)?;
     for script in schema::scripts(selection) {
         scratch.execute_batch(&script).map_err(rows::error)?;
+    }
+    if logged {
+        scratch
+            .execute_batch(&schema::changes(selection.0))
+            .map_err(rows::error)?;
     }
     Ok(scratch)
 }
@@ -243,11 +262,9 @@ fn tokens(sql: &str) -> Vec<&str> {
 pub(crate) fn type_checks(
     layout: crate::SqlitePackLayout,
     acquisition: crate::SqliteAcquisitionSchema,
+    logged: bool,
 ) -> Result<Vec<(String, String)>, BackendError> {
-    let trusted = rusqlite::Connection::open_in_memory().map_err(rows::error)?;
-    for script in schema::scripts((layout, acquisition)) {
-        trusted.execute_batch(&script).map_err(rows::error)?;
-    }
+    let trusted = shipped_scripts((layout, acquisition), logged)?;
     let work = RefCell::new(SqlWork::default());
     let tables = query::run(&trusted, "SELECT name FROM sqlite_schema WHERE type='table' AND substr(name,1,7)!='sqlite_' ORDER BY name", vec![], &work)?;
     let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
@@ -267,6 +284,9 @@ pub(crate) fn type_checks(
                 "INTEGER" => "integer",
                 "TEXT" => "text",
                 "BLOB" => "blob",
+                // A STRICT table's `ANY` column (the change log's keys)
+                // declares no storage class to check.
+                "ANY" => continue,
                 _ => return Err(BackendError::Integrity),
             };
             let non_null: i64 = column.get(3)?;

@@ -2378,3 +2378,37 @@ fn a_refused_seal_cleans_up_under_the_writer_lane() {
     competitor.join().unwrap();
     drop(held);
 }
+
+#[test]
+fn a_rebuild_ends_an_export_chain_and_a_new_mark_starts_another() {
+    use layerfs_persistence::replication::{
+        export_changes, mark_base, read_state, unmark_base, ChangeError,
+    };
+    let (temp, handles, path) = create_store();
+    let live = filesystem_root(&handles, 1);
+    initialize(&handles, 1, live);
+    drop(handles);
+    let base = mark_base(&path, [5; 32]).unwrap();
+    let handles = reopen(&path);
+    let dead = whole_file(&handles, b"nobody reaches this object");
+    let receipt = handles.compact(&request(3)).unwrap();
+    assert_eq!(receipt.path, CompactPath::Rebuild);
+    let reopened = reopen(&path);
+    assert!(located(&reopened, live), "the retained object survives");
+    assert!(!located(&reopened, dead), "the dead object is collected");
+    clean(&reopened);
+    drop(reopened);
+    // The rebuilt file keeps the change log's tables and triggers but none of
+    // its state: it no longer follows the chain it was marked for.
+    assert_eq!(read_state(&path).unwrap(), None);
+    assert!(matches!(
+        export_changes(&path, base, &temp.join("stale")),
+        Err(ChangeError::NotBase)
+    ));
+    let again = mark_base(&path, [6; 32]).unwrap();
+    assert_ne!(again.state, base.state);
+    let none = export_changes(&path, again, &temp.join("none")).unwrap();
+    assert_eq!((none.after, none.bytes), (again, 0));
+    unmark_base(&path).unwrap();
+    clean(&reopen(&path));
+}

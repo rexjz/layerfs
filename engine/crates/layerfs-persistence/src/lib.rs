@@ -12,6 +12,7 @@ mod history;
 /// Test-only re-exports for unit checks that live outside product source.
 #[doc(hidden)]
 pub mod internals;
+pub mod replication;
 mod storage;
 pub mod upgrade;
 pub use backend::error::{outdated_store, upgradable_store};
