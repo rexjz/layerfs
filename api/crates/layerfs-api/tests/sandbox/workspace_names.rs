@@ -97,6 +97,23 @@ fn sandbox_one(home: &Path) {
 }
 
 #[test]
+fn workspace_list_shows_the_recorded_id_only_in_detail() {
+    let home = home_with_a_named_workspace("list-id");
+    let id = t(&"ab".repeat(32));
+    for detail in [false, true] {
+        let args = [("detail", SdkValue::Bool(detail))];
+        let page = call(&home, "workspace.list", &args).unwrap();
+        let Some(SdkValue::List(items)) = page.get("items") else {
+            panic!("{page:?}");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].get_text("workspace"), Some("one:dev"));
+        assert_eq!(items[0].get("id"), detail.then_some(&id));
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn a_name_is_unique_in_its_sandbox() {
     let _daemon = crate::stand_in_daemon();
     let home = home_with_a_named_workspace("unique");
